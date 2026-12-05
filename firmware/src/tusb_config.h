@@ -96,8 +96,10 @@ extern "C" {
 #endif
 
 //------------- CLASS -------------//
-#define CFG_TUD_HID 3
-#define CFG_TUD_CDC 2
+/* 5 条 HID: CardIO / NKRO 键盘 / 灯光 / CLI over HID / AimeIO over HID */
+#define CFG_TUD_HID 5
+/* 只剩一个串口: aimeport (给游戏的 AIME 口)。CLI 已改走 HID。 */
+#define CFG_TUD_CDC 1
 #define CFG_TUD_MSC 0
 #define CFG_TUD_MIDI 0
 #define CFG_TUD_VENDOR 0

@@ -123,20 +123,56 @@ static inline void wait_ms(uint32_t time_ms)
     _wait_until(false, time_ms);
 }
 
+/*
+ * NSS 拉低后 / 拉高后的等待时间。
+ * 原版是写死的 2ms + 3ms —— 每次 SPI 收发都要空等 5ms, 而一次寻卡有十几次收发,
+ * 一轮下来就是几十上百毫秒, 这才是"读卡慢"的大头。
+ * 这些延时是为了迁就市面模块的时序问题而加的, 直接删掉有读不到卡的风险,
+ * 所以做成可配置: 默认保持原值, 用户可以用 "nfc spi <low_us> <high_us>" 自己往下试。
+ */
+static uint32_t nss_low_wait_us = NFC_SPI_LOW_WAIT_US_DEFAULT;
+static uint32_t nss_high_wait_us = NFC_SPI_HIGH_WAIT_US_DEFAULT;
+
+void pn5180_set_spi_timing(uint32_t low_us, uint32_t high_us)
+{
+    nss_low_wait_us = low_us;
+    nss_high_wait_us = high_us;
+}
+
+void pn5180_get_spi_timing(uint32_t *low_us, uint32_t *high_us)
+{
+    *low_us = nss_low_wait_us;
+    *high_us = nss_high_wait_us;
+}
+
+static inline void delay_us_serviced(uint32_t us)
+{
+    uint64_t timeout = time_us_64() + us;
+    uint64_t next_waitloop = time_us_64() + 1000;
+
+    while (time_us_64() < timeout) {
+        if (wait_loop && (time_us_64() >= next_waitloop)) {
+            wait_loop();
+            next_waitloop += 1000;
+        }
+        sleep_us(10);
+    }
+}
+
 static inline bool begin_transmission()
 {
     if (!wait_not_busy()) {
         return false;
     }
     gpio_put(gpio_nss, 0);
-    wait_ms(2);
+    delay_us_serviced(nss_low_wait_us);
     return true;
 }
 
 static inline void end_transmission()
 {
     gpio_put(gpio_nss, 1);
-    wait_ms(3);
+    delay_us_serviced(nss_high_wait_us);
 }
 
 void pn5180_set_wait_loop(pn5180_wait_loop_t loop)
@@ -206,6 +242,82 @@ void pn5180_send_data(const uint8_t *data, uint8_t len, uint8_t last_bits)
     read_write(buf, sizeof(buf), NULL, 0);
 }
 
+/* 等卡响应的超时 (毫秒), 可用 "nfc rx <ms>" 调; 手机这类慢卡需要给足时间 */
+static int rx_timeout_ms = NFC_RX_TIMEOUT_MS_DEFAULT;
+
+void pn5180_set_rx_timeout(int ms)
+{
+    if (ms < NFC_RX_TIMEOUT_MS_MIN) {
+        ms = NFC_RX_TIMEOUT_MS_MIN;
+    }
+    if (ms > NFC_RX_TIMEOUT_MS_MAX) {
+        ms = NFC_RX_TIMEOUT_MS_MAX;
+    }
+    rx_timeout_ms = ms;
+}
+
+int pn5180_get_rx_timeout(void)
+{
+    return rx_timeout_ms;
+}
+
+/* FeliCa 的射频配置是否已经就绪 (手机需要连续的场, 不能每轮都复位重配) */
+static bool felica_warm;
+
+/* 已经双重校验过的卡: 同一张卡继续在读头上时就不必每轮再校验一遍 */
+static uint8_t confirmed_idm[8];
+static bool have_confirmed;
+
+/*
+ * 等"收到新数据"中断 (RX_IRQ = bit0), 最多 timeout_ms。
+ *
+ * 原版是"发完命令 sleep_ms(1) 然后直接读缓冲", 有两个问题:
+ *   - 实体卡 1ms 内就答得上来, 但手机/手表上的 FeliCa (HCE 模拟) 要几毫秒到
+ *     几十毫秒才醒, 固定 1ms 直接读空;
+ *   - 读之前不看中断/RX 状态, 拿到的是上一轮的残留数据 (把 nfc spi 调小、
+ *     SPI 变快之后, 原来那点隐含等待也没了)。
+ */
+static bool wait_rx_irq(int timeout_ms)
+{
+    uint64_t deadline = time_us_64() + (uint64_t)timeout_ms * 1000;
+    uint64_t next_loop = time_us_64() + 1000;
+
+    for (;;) {
+        if ((pn5180_get_irq() & 0x01) != 0) {   /* RX_IRQ */
+            return true;
+        }
+        if (time_us_64() >= deadline) {
+            return false;
+        }
+        if (wait_loop && (time_us_64() >= next_loop)) {
+            wait_loop();
+            next_loop += 1000;
+        }
+        sleep_us(100);
+    }
+}
+
+/* 发一条命令并等响应到齐: 返回 true 表示收到了正好 expect 个字节 */
+static bool transceive(const uint8_t *cmd, uint8_t len, uint8_t last_bits, uint32_t expect)
+{
+    pn5180_clear_irq(0x000fffff);
+    pn5180_send_data(cmd, len, last_bits);
+
+    if (!wait_rx_irq(rx_timeout_ms)) {
+        return false;
+    }
+
+    return (pn5180_get_rx() & 0x1ff) == expect;
+}
+
+/* 发命令并只等 RX 中断 (FeliCa 的响应自带长度字段, 不必再读一次 RX_STATUS) */
+static bool send_wait_rx(const uint8_t *cmd, uint8_t len, uint8_t last_bits)
+{
+    pn5180_clear_irq(0x000fffff);
+    pn5180_send_data(cmd, len, last_bits);
+    return wait_rx_irq(rx_timeout_ms);
+}
+
 void pn5180_read_data(uint8_t *data, uint8_t len)
 {
     uint8_t buf[] = { CMD_READ_DATA, 0x00 };
@@ -227,7 +339,7 @@ void pn5180_load_rf_config(uint8_t tx_cfg, uint8_t rx_cfg)
 void pn5180_rf_field(bool on)
 {
     uint8_t buf[] = { on ? CMD_RF_ON : CMD_RF_OFF, 0 };
-    read_write(buf, sizeof(buf), NULL, 0);   
+    read_write(buf, sizeof(buf), NULL, 0);
 }
 
 void pn5180_reset()
@@ -286,8 +398,7 @@ static bool anti_collision(uint8_t code, uint8_t uid[5], uint8_t *sak)
 {
     rf_crc_off();
     uint8_t cmd[7] = { code, 0x20 };
-    pn5180_send_data(cmd, 2, 0);
-    if ((pn5180_get_rx() & 0x1ff) != 5) {
+    if (!transceive(cmd, 2, 0, 5)) {
         return false;
     }
     pn5180_read_data(cmd + 2, 5); // uid
@@ -296,8 +407,7 @@ static bool anti_collision(uint8_t code, uint8_t uid[5], uint8_t *sak)
     rf_crc_on();
     cmd[0] = code;
     cmd[1] = 0x70;
-    pn5180_send_data(cmd, 7, 0);
-    if ((pn5180_get_rx() & 0x1ff) != 1) {
+    if (!transceive(cmd, 7, 0, 1)) {
         return false;
     }
     pn5180_read_data(sak, 1); // sak
@@ -306,6 +416,7 @@ static bool anti_collision(uint8_t code, uint8_t uid[5], uint8_t *sak)
 
 static void poll_mifare_0()
 {
+    felica_warm = false;        /* 换了 14443A 的射频配置, FeliCa 那边不再"热" */
     pn5180_reset();
     pn5180_load_rf_config(0x00, 0x80);
     pn5180_rf_field(true);
@@ -322,8 +433,7 @@ static void poll_mifare_1()
     mi_poll.ready = true;
 
     uint8_t cmd[1] = {0x26};
-    pn5180_send_data(cmd, 1, 7);
-    if ((pn5180_get_rx() & 0x1ff) != 2) {
+    if (!transceive(cmd, 1, 7, 2)) {
         mi_poll.ready = false;
         return;
     }
@@ -377,17 +487,23 @@ static uint8_t idm_cache[8] = {0};
 
 bool pn5180_poll_felica(uint8_t uid[8], uint8_t pmm[8], uint8_t syscode[2], bool from_cache)
 {
-    pn5180_reset();
-    pn5180_load_rf_config(0x09, 0x89);
-    pn5180_rf_field(true);
-
-    pn5180_and_reg(PN5180_REG_SYSTEM_CONFIG, 0xffffffbf);
-    pn5180_or_reg(PN5180_REG_SYSTEM_CONFIG, 0x03);
+    /*
+     * 只在"还没配好"或"上一轮没读到"时才复位重配。
+     *
+     * 原版每一轮寻卡都 pn5180_reset() + load_rf_config(), 射频场会断一次 ——
+     * 实体卡无所谓, 但手机/手表上的 FeliCa 是 HCE 模拟的, 需要连续的场维持
+     * NFC 握手, 每轮断一次就永远读不到。所以这里把"热路径"保持住。
+     */
+    if (!felica_warm) {
+        pn5180_reset();
+        pn5180_load_rf_config(0x09, 0x89);
+        pn5180_rf_field(true);
+        pn5180_and_reg(PN5180_REG_SYSTEM_CONFIG, 0xffffffbf);
+        pn5180_or_reg(PN5180_REG_SYSTEM_CONFIG, 0x03);
+        felica_warm = true;
+    }
 
     uint8_t cmd[] = {0x06, 0x00, 0xff, 0xff, 0x01, 0x00};
-
-	pn5180_send_data(cmd, sizeof(cmd), 0x00);
-    sleep_ms(1);
 
     struct __attribute__((packed)) {
         uint8_t len;
@@ -396,23 +512,47 @@ bool pn5180_poll_felica(uint8_t uid[8], uint8_t pmm[8], uint8_t syscode[2], bool
         uint8_t pmm[8];
         uint8_t syscode[2];
     } out = { 0 };
+
+    if (!send_wait_rx(cmd, sizeof(cmd), 0x00)) {
+        felica_warm = false;   /* 没答上来: 下一轮重新复位, 别把芯片留在怪状态 */
+        have_confirmed = false;
+        return false;
+    }
     pn5180_read_data((uint8_t *)&out, sizeof(out));
 
     if ((out.len != sizeof(out)) || (out.cmd != 0x01)) {
+        felica_warm = false;
+        have_confirmed = false;
         return false;
     }
+
+    /* 和上一轮已确认的卡一致 —— 就不用再做双重校验了 (省 5 次 SPI 收发) */
+    bool same_as_confirmed = have_confirmed &&
+                             (memcmp(confirmed_idm, out.idm, 8) == 0);
 
     memcpy(uid, out.idm, 8);
     memcpy(pmm, out.pmm, 8);
     memcpy(syscode, out.syscode, 2);
 
-    /* double check the result */
-	pn5180_send_data(cmd, sizeof(cmd), 0x00);
-    sleep_ms(1);
-    pn5180_read_data((uint8_t *)&out, sizeof(out));
-    if ((out.len != sizeof(out)) || (out.cmd != 0x01) ||
-        (memcmp(uid, out.idm, 8) != 0)) {
-        return false;
+    if (!same_as_confirmed) {
+        /*
+         * 新卡 / 换卡了: 做一次双重校验 (防误读)。
+         * 手机常常没法在极短时间内连答两次:
+         *   第二次答得一样   -> 通过
+         *   第二次答得不一样 -> 判为不稳定, 拒绝
+         *   第二次干脆没答   -> 接受第一次 (手机的正常表现)
+         */
+        if (send_wait_rx(cmd, sizeof(cmd), 0x00)) {
+            pn5180_read_data((uint8_t *)&out, sizeof(out));
+            if ((out.len == sizeof(out)) && (out.cmd == 0x01) &&
+                (memcmp(uid, out.idm, 8) != 0)) {
+                felica_warm = false;
+                have_confirmed = false;
+                return false;
+            }
+        }
+        memcpy(confirmed_idm, uid, 8);
+        have_confirmed = true;
     }
 
     memcpy(idm_cache, uid, 8);
@@ -421,6 +561,7 @@ bool pn5180_poll_felica(uint8_t uid[8], uint8_t pmm[8], uint8_t syscode[2], bool
 
 bool pn5180_poll_vicinity(uint8_t uid[8])
 {
+    felica_warm = false;        /* 换了 15693 的射频配置 */
     pn5180_reset();
     pn5180_load_rf_config(0x0d, 0x8d);
     pn5180_rf_field(true);
@@ -562,7 +703,7 @@ bool pn5180_mifare_read(uint8_t block_id, uint8_t block_data[16])
 
 bool pn5180_felica_read(uint16_t svc_code, uint16_t block_id, uint8_t block_data[16])
 {
-    uint8_t cmd[] = {0x10, 0x06, 
+    uint8_t cmd[] = {0x10, 0x06,
                     idm_cache[0], idm_cache[1],
                     idm_cache[2], idm_cache[3],
                     idm_cache[4], idm_cache[5],
@@ -624,7 +765,7 @@ bool pn5180_15693_read(const uint8_t uid[8], uint8_t block_id, uint8_t block_dat
         wait_ms(5);
         status = pn5180_get_irq();
     }
-  
+
     uint16_t len = pn5180_get_rx() & 0x1ff;
 
     uint8_t buf[5] = { 0 };

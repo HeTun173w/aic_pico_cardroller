@@ -1,7 +1,7 @@
 /*
  * PN5180 NFC Reader
  * WHowe <github.com/whowechina>
- * 
+ *
  */
 
 #ifndef PN5180_H
@@ -35,6 +35,14 @@ void pn5180_read_eeprom(uint8_t addr, uint8_t *buf, uint8_t len);
 
 void pn5180_load_rf_config(uint8_t tx_cfg, uint8_t rx_cfg);
 void pn5180_rf_field(bool on);
+
+/* SPI 时序: NSS 拉低后 / 拉高后的等待 (微秒)。见 board_defs.h 的默认值 */
+void pn5180_set_spi_timing(uint32_t low_us, uint32_t high_us);
+void pn5180_get_spi_timing(uint32_t *low_us, uint32_t *high_us);
+
+/* 等卡响应的超时 (毫秒): 手机/手表上的 FeliCa (HCE) 响应慢, 需要给足 */
+void pn5180_set_rx_timeout(int ms);
+int pn5180_get_rx_timeout(void);
 
 
 uint32_t pn5180_get_irq();

@@ -1,7 +1,7 @@
 /*
  * AIME Reader
  * WHowe <github.com/whowechina>
- * 
+ *
  * Use NFC Module to read AIME
  */
 
@@ -12,7 +12,6 @@
 #include <string.h>
 
 #include "hardware/gpio.h"
-#include "hardware/i2c.h"
 
 #include "nfc.h"
 #include "aime.h"
@@ -21,7 +20,12 @@ static bool debug = false;
 #define DEBUG(...) if (nfc_runtime.debug) printf(__VA_ARGS__)
 
 #define AIME_EXPIRE_US (1200 * 1000000ULL)
-#define AIME_FAST_EXPIRE_US (3 * 1000000ULL)
+/*
+ * 主机拔掉 DTR 后多久算"游戏走了"。
+ * 原版 3 秒太短: 游戏偶尔抖一下 DTR (或者短暂没发帧) 就会被判为离开,
+ * 读卡器模式跟着来回切, 灯光逻辑也被带着跳。放宽到 15 秒。
+ */
+#define AIME_FAST_EXPIRE_US (15 * 1000000ULL)
 
 enum {
     CMD_GET_FW_VERSION = 0x30,
@@ -77,7 +81,7 @@ static struct {
     uint8_t idm[8];
     const uint8_t pmm[8];
     const uint8_t syscode[2];
-} virtual_aic = { false, false, 
+} virtual_aic = { false, false,
                   "", "\x00\xf1\x00\x00\x00\x01\x43\x00", "\x88\xb4" };
 
 static void putc_trap(uint8_t byte)
@@ -333,9 +337,6 @@ static void cmd_detect_card()
     }
 
     send_response();
-    if (card.card_type != NFC_CARD_NONE) {
-        nfc_identify_last_card();
-    }
 }
 
 static void cmd_card_select()
@@ -372,6 +373,9 @@ static void cmd_felica()
 }
 
 static uint32_t led_color;
+/* 游戏是否真的下发过灯色 —— 决定刚连上时要不要把灯交还给游戏。
+ * (没下发过就交还 = 把灯刷黑, 这就是"进游戏读卡器黑了、刷卡才亮"的原因) */
+static bool led_color_set;
 
 static void cmd_led_rgb()
 {
@@ -379,6 +383,7 @@ static void cmd_led_rgb()
     uint8_t g = request.payload[1];
     uint8_t b = request.payload[2];
     led_color = r << 16 | g << 8 | b;
+    led_color_set = true;
 
     build_response(0);
     send_response();
@@ -437,7 +442,7 @@ static void handle_frame()
             DEBUG("\nAIME: card select");
             cmd_card_select();
             break;
-        
+
         case CMD_MIFARE_AUTHORIZE_A:
             DEBUG("\nAIME: auth A");
             cmd_mifare_auth(0);
@@ -447,7 +452,7 @@ static void handle_frame()
             DEBUG("\nAIME: auth B");
             cmd_mifare_auth(1);
             break;
-        
+
         case CMD_MIFARE_READ:
             DEBUG("\nAIME: mifare read");
             cmd_mifare_read();
@@ -551,4 +556,9 @@ void aime_dtr_off()
 uint32_t aime_led_color()
 {
     return led_color;
+}
+
+bool aime_led_color_set()
+{
+    return led_color_set;
 }

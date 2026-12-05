@@ -1,7 +1,7 @@
 /*
  * NFC Operations
  * WHowe <github.com/whowechina>
- * 
+ *
  */
 
 #ifndef NFC_H
@@ -9,7 +9,6 @@
 
 #include <stdint.h>
 #include <stdbool.h>
-#include "hardware/i2c.h"
 #include "hardware/spi.h"
 
 typedef enum {
@@ -20,30 +19,6 @@ typedef enum {
 } nfc_card_type;
 
 const char *nfc_card_type_str(nfc_card_type card_type);
-
-typedef enum {
-    CARD_NONE,
-    CARD_AIC,
-    CARD_AIC_SEGA,
-    CARD_AIC_KONAMI,
-    CARD_AIC_BANA,
-    CARD_AIC_NESICA,
-    CARD_AIC_VIRTUAL,
-    CARD_SUICA,
-    CARD_MIFARE,
-    CARD_AIME,
-    CARD_BANA,
-    CARD_NESICA,
-    CARD_VICINITY,
-    CARD_EAMUSE,
-} nfc_card_name;
-
-const char *nfc_card_name_str(nfc_card_name card_name);
-nfc_card_name nfc_last_card_name();
-void nfc_identify_last_card();
-
-typedef void (*card_name_listener_func)(nfc_card_name card_name);
-void nfc_set_card_name_listener(card_name_listener_func listener);
 
 typedef void (*nfc_wait_loop_t)();
 typedef struct {
@@ -63,28 +38,44 @@ typedef struct {
 
 extern nfc_runtime_t nfc_runtime;
 
-bool nfc_init_i2c(i2c_inst_t *port, uint8_t scl, uint8_t sda, uint32_t freq);
+/* 只有 PN5180 (SPI) 一个模块了, 见 lib/pn5180.c */
 bool nfc_init_spi(spi_inst_t *port, uint8_t miso, uint8_t sck, uint8_t mosi,
                   uint8_t rst, uint8_t nss, uint8_t busy);
 
+/* PN5180 的 SPI 时序 (NSS 拉低/拉高后的等待, 微秒)。
+ * 默认值是原版写死的 2ms / 3ms —— 每次 SPI 收发都空等这么久, 一次寻卡有十几次
+ * 收发, 是读卡慢的主要来源。可用 "nfc spi <low> <high>" 命令现场调小。 */
+#define NFC_SPI_LOW_WAIT_US_DEFAULT 2000
+#define NFC_SPI_HIGH_WAIT_US_DEFAULT 3000
+#define NFC_SPI_WAIT_US_MAX 20000
+void nfc_set_spi_timing(uint32_t low_us, uint32_t high_us);
+void nfc_get_spi_timing(uint32_t *low_us, uint32_t *high_us);
+
+/*
+ * 等卡响应的超时 (毫秒)。实体卡 1~2ms 就答得上来, 但手机/手表上的 FeliCa
+ * (HCE 模拟) 要几毫秒到几十毫秒才醒 —— 这个值太小会读不到手机卡。
+ * 用 "nfc rx <ms>" 调整。
+ */
+#define NFC_RX_TIMEOUT_MS_DEFAULT 30
+#define NFC_RX_TIMEOUT_MS_MIN 5
+#define NFC_RX_TIMEOUT_MS_MAX 200
+void nfc_set_rx_timeout(int ms);
+int nfc_get_rx_timeout(void);
+
 /* port and gpio should be initialized before attach */
-void nfc_attach_i2c(i2c_inst_t *port);
 void nfc_attach_spi(spi_inst_t *port, uint8_t rst, uint8_t nss, uint8_t busy);
-/* should attach i2c or spi port before nfc_init() */
-bool nfc_init();
+/* nfc_init_spi() 里已经完成初始化, 不再需要单独调用 */
 
 
 /* should be called only after init */
 void nfc_set_wait_loop(nfc_wait_loop_t loop);
 
 void nfc_rf_field(bool on);
+/* 射频场是否开着 (CardIO 模式用它避免每个轮询周期反复开关场) */
+bool nfc_rf_field_on(void);
 
 nfc_card_t nfc_detect_card();
 nfc_card_t nfc_detect_card_ex(bool mifare, bool felica, bool vicinity);
-
-uint16_t nfc_last_atqa();
-uint8_t nfc_last_sak();
-uint16_t nfc_last_syscode();
 
 const char *nfc_lookup_14443a_type(uint8_t sak);
 const char *nfc_lookup_felica_syscode(uint16_t syscode);

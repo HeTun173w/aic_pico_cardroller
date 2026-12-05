@@ -1,7 +1,7 @@
 /*
  * Controller Config and Runtime Data
  * WHowe <github.com/whowechina>
- * 
+ *
  * Config is a global data structure that stores all the configuration
  * Runtime is something to share between files.
  */
@@ -22,7 +22,6 @@ aic_runtime_t aic_runtime;
 
 static void config_loaded()
 {
-    aic_cfg->lcd.orientation %= 3;
     if ((aic_cfg->reader.mode != MODE_AIME0) &&
         (aic_cfg->reader.mode != MODE_AIME1) &&
         (aic_cfg->reader.mode != MODE_BANA)) {

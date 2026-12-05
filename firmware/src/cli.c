@@ -8,6 +8,7 @@
 #include "pico/stdlib.h"
 #include "pico/bootrom.h"
 #include "cli.h"
+#include "cli_hid.h"
 #include "save.h"
 
 #define MAX_COMMANDS 32
@@ -153,7 +154,11 @@ void cli_run()
     static uint64_t connect_time = 0;
     static bool welcomed = false;
 
-    bool connected = stdio_usb_connected();
+    /*
+     * CLI 只走 HID: 串口那条 CLI 通道已经删除, 剩下唯一的串口是给游戏的 AIME 口,
+     * 而且 stdio 也不再挂在 USB 上了 —— 所以连通与否只看 HID 有没有人说话。
+     */
+    bool connected = cli_hid_connected();
 
     bool just_connected = connected && !was_connected;
     was_connected = connected;
@@ -197,8 +202,15 @@ void cli_run()
         }
         return;
     }
-    
+
     cmd_buf[cmd_len] = '\0';
+
+    /* 空命令行 (网页那边的 HID 心跳就是发换行): 只回一个提示符, 不报未知命令 */
+    if (cmd_len == 0) {
+        printf("\n%s", cli_prompt);
+        return;
+    }
+
     cmd_len = 0;
 
     printf("\n");

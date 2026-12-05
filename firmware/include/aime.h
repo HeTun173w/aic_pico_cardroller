@@ -26,5 +26,7 @@ bool aime_is_active();
 void aime_dtr_off();
 
 uint32_t aime_led_color();
+/* 游戏是否下发过灯色 (没下发过就别去动灯, 否则会把灯刷黑) */
+bool aime_led_color_set();
 
 #endif

@@ -14,10 +14,12 @@
 #include "board_defs.h"
 
 #include "nfc.h"
-#include "gui.h"
 #include "light.h"
 
 #define LAST_CARD_TIMEOUT_US 60000000
+/* 卡状态变化上报给游戏的最小间隔: 原来写的是 1000000 (1 秒),
+ * 意味着插卡/拔卡最快也要 1 秒才送到 spice2x, 快速刷卡会被拖住 */
+#define CARDIO_REPORT_INTERVAL_US 40000
 
 static struct {
     uint8_t current[9];
@@ -51,7 +53,7 @@ void cardio_report_cardio()
     uint64_t now = time_us_64();
 
     if ((memcmp(hid_cardio.current, hid_cardio.reported, 9) != 0) &&
-        (now - hid_cardio.report_time > 1000000)) {
+        (now - hid_cardio.report_time > CARDIO_REPORT_INTERVAL_US)) {
 
         tud_hid_n_report(0x00, hid_cardio.current[0], hid_cardio.current + 1, 8);
         memcpy(hid_cardio.reported, hid_cardio.current, 9);
@@ -61,7 +63,7 @@ void cardio_report_cardio()
 
 static void start_autopin(const char *pin, uint8_t delay)
 {
-    const char *keymap = KEYPAD_NKRO_MAP;
+    const char *keymap = AUTOPIN_KEY_CODES;
     autopin_ctx.active = true;
     autopin_ctx.index = 0;
     autopin_ctx.pin_time = time_us_64() + delay * 1000000;
@@ -107,7 +109,7 @@ static void check_autopin(bool new_card)
                 printf("\nDelayed PIN-entry scheduled.");
                 start_autopin(aic_cfg->autopin.entries[i].pin, aic_cfg->autopin.entries[i].delay);
             }
-        }   
+        }
         break;
     }
 }
@@ -173,7 +175,6 @@ static void update_cardio(nfc_card_t *card)
             return;
     }
 
-    gui_report_card_id(hid_cardio.current + 1, 8, true, NFC_CARD_NONE);
     printf(" -> CardIO ");
     for (int i = 1; i < 9; i++) {
         printf("%02X", hid_cardio.current[i]);
@@ -192,7 +193,7 @@ static void update_cardio(nfc_card_t *card)
     }
 
     last_card.time = time_us_64();
-  
+
     check_autopin(new_card);
 }
 
@@ -200,13 +201,15 @@ void cardio_run(bool hid_light)
 {
     static nfc_card_t old_card = { 0 };
 
-    nfc_rf_field(true);
+    /*
+     * 射频场交给寻卡流程自己管 (PN5180 每次寻卡都会把场打开), 这里不再
+     * 每个周期开关一次。
+     *
+     * 原因: 原来的"每轮开场 -> 寻卡 -> 关场"会让射频场不停闪断。实体卡无所谓,
+     * 但手机/手表上的 FeliCa (HCE 模拟) 需要连续的场维持 NFC 握手, 场一闪断就
+     * 永远读不到。现在没插卡时场也一直开着 —— 这也正是真实读卡器的行为。
+     */
     nfc_card_t card = nfc_detect_card();
-    if (card.card_type != NFC_CARD_NONE) {
-        nfc_identify_last_card();
-        gui_report_card_id(card.uid, card.len, false, card.card_type);
-    }
-    nfc_rf_field(false);
 
     if (memcmp(&old_card, &card, sizeof(old_card)) == 0) {
         return;
@@ -216,9 +219,15 @@ void cardio_run(bool hid_light)
 
     if (!hid_light) {
         if (card.card_type != NFC_CARD_NONE) {
-            light_rainbow(30, 0, aic_cfg->light.level_active);
+            int fast = light_fx_speed() * 2;   /* 刷卡时快一倍 */
+            if (fast > LIGHT_FX_SPEED_MAX) {
+                fast = LIGHT_FX_SPEED_MAX;
+            }
+            light_fx(AIC_CFG_LIGHT_FX, fast, aic_cfg->light.level_active, 0);
         } else {
-            light_rainbow(1, 3000, aic_cfg->light.level_idle);
+            /* 亮度统一用 level_active: 没有"待机变暗"这一说了 */
+            light_fx(AIC_CFG_LIGHT_FX, light_fx_speed(),
+                     aic_cfg->light.level_active, 2500);
         }
     }
 

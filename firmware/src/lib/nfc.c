@@ -8,25 +8,24 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "hardware/i2c.h"
+#include "pico/stdlib.h"
+
 #include "hardware/gpio.h"
 
 #include "nfc.h"
-#include "pn532.h"
 #include "pn5180.h"
 
 #define DEBUG(...) { if (nfc_runtime.debug) printf(__VA_ARGS__); }
 
 nfc_runtime_t nfc_runtime;
 
+/* 只保留 PN5180 —— PN532 那条路径已整条移除 (见 CARD_READING.md) */
 static enum {
-    NFC_MODULE_PN532 = 0,
-    NFC_MODULE_PN5180,
+    NFC_MODULE_PN5180 = 0,
     NFC_MODULE_UNKNOWN,
 } nfc_module = NFC_MODULE_UNKNOWN;
 
 static const char *nfc_module_names[] = {
-    "PN532",
     "PN5180",
     "Unknown",
 };
@@ -49,30 +48,6 @@ const char *nfc_card_type_str(nfc_card_type card_type)
         return "Unknown";
     }
     return card_type_str[card_type];
-}
-
-static const char *card_name_str[] = {
-    "None",
-    "Amusement IC Generic",
-    "Amusement IC SEGA",
-    "Amusement IC KONAMI",
-    "Amusement IC Bandai Namco",
-    "Amusement IC NESiCA",
-    "Amusement IC Virtual",
-    "MIFARE Generic",
-    "AIME",
-    "Bandai Namco Passport",
-    "NESiCA",
-    "Vicinity Generic",
-    "E-Amusement Pass",
-};
-
-const char *nfc_card_name_str(nfc_card_name card_name)
-{
-    if (card_name >= sizeof(card_name_str) / sizeof(card_name_str[0])) {
-        return "None";
-    }
-    return card_name_str[card_name];
 }
 
 const char *nfc_lookup_14443a_type(uint8_t sak)
@@ -121,56 +96,12 @@ const char *nfc_lookup_felica_syscode(uint16_t syscode)
     return "FeliCa Unknown";
 }
 
-#define CARD_INFO_TIMEOUT_US (1000 * 1000)
-
 static struct {
     uint16_t atqa;
     uint8_t sak;
     uint16_t syscode;
 } last_meta;
 
-static nfc_card_name last_card_name = CARD_NONE;
-static bool last_name_final;
-static uint64_t last_card_name_time = 0;
-static card_name_listener_func card_name_listener;
-
-static inline bool last_name_active()
-{
-    return time_us_64() - last_card_name_time <= CARD_INFO_TIMEOUT_US;
-}
-
-static void update_card_name(nfc_card_name card_name, bool final)
-{
-    if (last_name_active() && last_name_final && (last_card_name != card_name)) {
-        // If the last name was final and different, we don't accept the new one
-        return;
-
-    }
-
-    last_card_name = card_name;
-    last_name_final = final;
-
-    last_card_name_time = time_us_64();
-    if (card_name_listener) {
-        card_name_listener(card_name);
-    }
-}
-
-void nfc_set_card_name_listener(card_name_listener_func listener)
-{
-    card_name_listener = listener;
-}
-
-nfc_card_name nfc_last_card_name()
-{
-    if (!last_name_active()) {
-        return CARD_NONE;
-    }
-
-    return last_card_name;
-}
-
-#define func_null NULL
 struct {
     const char *(*firmware_ver)();
     bool (*poll_mifare)(uint8_t uid[7], int *len, uint16_t *atqa, uint8_t *sak);
@@ -184,18 +115,7 @@ struct {
     void (*select)(int phase);
     void (*deselect)();
     bool (*iso15693_read)(const uint8_t uid[8], uint8_t block_id, uint8_t block_data[4]);
-} api[3] = {
-    {
-        pn532_firmware_ver,
-        pn532_poll_mifare, pn532_poll_felica, func_null,
-        pn532_rf_field,
-        pn532_mifare_auth, pn532_mifare_read,
-        pn532_felica_read,
-        pn532_set_wait_loop,
-        pn532_select,
-        pn532_deselect,
-        func_null,
-    },
+} api[2] = {
     {
         pn5180_firmware_ver,
         pn5180_poll_mifare, pn5180_poll_felica, pn5180_poll_vicinity,
@@ -211,25 +131,11 @@ struct {
 };
 
 static struct {
-    i2c_inst_t *port;
-} i2c = {0};
-
-static struct {
     spi_inst_t *port;
     uint8_t rst;
     uint8_t nss;
     uint8_t busy;
 } spi = {0};
-
-static bool find_pn532()
-{
-    if ((i2c.port) && pn532_init(i2c.port)) {
-        nfc_module = NFC_MODULE_PN532;
-        return true;
-    }
-    nfc_module = NFC_MODULE_UNKNOWN;
-    return false;
-}
 
 static bool find_pn5180()
 {
@@ -239,11 +145,6 @@ static bool find_pn5180()
     }
     nfc_module = NFC_MODULE_UNKNOWN;
     return false;
-}
-
-void nfc_attach_i2c(i2c_inst_t *port)
-{
-    i2c.port = port;
 }
 
 void nfc_attach_spi(spi_inst_t *port, uint8_t rst, uint8_t nss, uint8_t busy)
@@ -259,25 +160,6 @@ static void gpio_uninit(uint8_t pin)
     gpio_set_function(pin, GPIO_FUNC_NULL);
     gpio_set_dir(pin, GPIO_IN);
     gpio_disable_pulls(pin);
-}
-
-bool nfc_init_i2c(i2c_inst_t *port, uint8_t scl, uint8_t sda, uint32_t freq)
-{
-    i2c_init(port, freq);
-    gpio_set_function(scl, GPIO_FUNC_I2C);
-    gpio_set_function(sda, GPIO_FUNC_I2C);
-    gpio_pull_up(scl);
-    gpio_pull_up(sda);
-
-    nfc_attach_i2c(port);
-
-    if (find_pn532()) {
-        return true;
-    }
-
-    gpio_uninit(scl);
-    gpio_uninit(sda);
-    return false;
 }
 
 bool nfc_init_spi(spi_inst_t *port, uint8_t miso, uint8_t sck, uint8_t mosi,
@@ -300,26 +182,6 @@ bool nfc_init_spi(spi_inst_t *port, uint8_t miso, uint8_t sck, uint8_t mosi,
     }
 
     return true;
-}
-
-bool nfc_init()
-{
-    if (nfc_module != NFC_MODULE_UNKNOWN) {
-        return true;
-    }
-
-    for (int retry = 0; retry < 3; retry++) {
-        if (i2c.port && pn532_init(i2c.port)) {
-            nfc_module = NFC_MODULE_PN532;
-        } else if (spi.port && pn5180_init(spi.port, spi.rst, spi.nss, spi.busy)) {
-            nfc_module = NFC_MODULE_PN5180;
-        }
-        if (nfc_module != NFC_MODULE_UNKNOWN) {
-            break;
-        }
-        sleep_ms(200);
-    }
-    return nfc_module != NFC_MODULE_UNKNOWN;
 }
 
 void nfc_set_wait_loop(nfc_wait_loop_t loop)
@@ -399,43 +261,68 @@ static bool nfc_detect_vicinity(nfc_card_t *card)
     return true;
 }
 
+static bool rf_field_on = false;
+
 void nfc_rf_field(bool on)
 {
+    rf_field_on = on;
     if (api[nfc_module].rf_field) {
         api[nfc_module].rf_field(on);
     }
 }
 
-static nfc_card_t last_card;
-static uint64_t last_card_time = 0;
-
-static void update_last_card(const nfc_card_t *card)
+/* 射频场当前是否开着 (CardIO 模式靠它做到"只开一次, 之后常开") */
+bool nfc_rf_field_on(void)
 {
-    last_card = *card;
-    last_card_time = time_us_64();
+    return rf_field_on;
+}
+
+/* PN5180 的 SPI 时序, 只有它用得上 */
+void nfc_set_spi_timing(uint32_t low_us, uint32_t high_us)
+{
+    pn5180_set_spi_timing(low_us, high_us);
+}
+
+void nfc_get_spi_timing(uint32_t *low_us, uint32_t *high_us)
+{
+    pn5180_get_spi_timing(low_us, high_us);
+}
+
+void nfc_set_rx_timeout(int ms)
+{
+    pn5180_set_rx_timeout(ms);
+}
+
+int nfc_get_rx_timeout(void)
+{
+    return pn5180_get_rx_timeout();
+}
+
+/* 记住上一次读到的卡型, 下一轮先试这种 —— FeliCa 卡不用每轮都先白试一遍
+ * 14443A, PN5180 上这一下能省掉一整套 reset + 射频配置 + 寻卡 */
+static nfc_card_type preferred_type = NFC_CARD_MIFARE;
+
+static bool nfc_detect_any(nfc_card_t *card)
+{
+    switch (preferred_type) {
+        case NFC_CARD_FELICA:
+            return nfc_detect_felica(card) || nfc_detect_mifare(card) ||
+                   nfc_detect_vicinity(card);
+        case NFC_CARD_VICINITY:
+            return nfc_detect_vicinity(card) || nfc_detect_mifare(card) ||
+                   nfc_detect_felica(card);
+        default:
+            return nfc_detect_mifare(card) || nfc_detect_felica(card) ||
+                   nfc_detect_vicinity(card);
+    }
 }
 
 nfc_card_t nfc_detect_card()
 {
     nfc_card_t card = { 0 };
 
-    if (nfc_detect_mifare(&card) ||
-        nfc_detect_felica(&card) ||
-        nfc_detect_vicinity(&card)) {
-
-        update_last_card(&card);
-        if (card.card_type == NFC_CARD_FELICA) {
-            if (memcmp(card.syscode, "\x88\xB4", 2) == 0) {
-                update_card_name(CARD_AIC, false);
-            } else if (memcmp(card.syscode, "\x00\x03", 2) == 0) {
-                update_card_name(CARD_SUICA, true);
-            }
-        } else if (card.card_type == NFC_CARD_MIFARE) {
-            update_card_name(CARD_MIFARE, false);
-        } else if (card.card_type == NFC_CARD_VICINITY) {
-            update_card_name(CARD_VICINITY, false);
-        }
-
+    if (nfc_detect_any(&card)) {
+        preferred_type = card.card_type;
         return card;
     }
 
@@ -450,70 +337,11 @@ nfc_card_t nfc_detect_card_ex(bool mifare, bool felica, bool vicinity)
     if ((mifare && nfc_detect_mifare(&card))
         || (felica && nfc_detect_felica(&card))
         || (vicinity && nfc_detect_vicinity(&card))) {
-        update_last_card(&card);
         return card;
     }
 
     card.card_type = NFC_CARD_NONE;
     return card;
-}
-
-uint16_t nfc_last_atqa()
-{
-    return last_meta.atqa;
-}
-
-uint8_t nfc_last_sak()
-{
-    return last_meta.sak;
-}
-
-uint16_t nfc_last_syscode()
-{
-    return last_meta.syscode;
-}
-
-static void identify_felica()
-{
-    nfc_felica_read(0x000b, 0x8082, last_card.uid);
-}
-
-static void identify_mifare()
-{
-    uint8_t buf_ignored[16];
-    if (nfc_mifare_read(0x00, buf_ignored)) {
-        // could be a NESiCA
-    } else if (nfc_mifare_auth(last_card.uid, 0x03, 0, 
-                        (const uint8_t *)"\x60\x90\xD0\x06\x32\xF5")) {
-        nfc_mifare_read(0x01, buf_ignored);
-    } else {
-        nfc_detect_card_ex(true, false, false);
-        nfc_mifare_auth(last_card.uid, 0x03, 1,
-                        (const uint8_t *)"WCCFv2");
-        nfc_mifare_read(0x01, buf_ignored);
-    }
-}
-
-static void identify_15693()
-{
-    uint8_t buf_ignored[16];
-    nfc_15693_read(last_card.uid, 0x1b, buf_ignored);
-}
-
-void nfc_identify_last_card()
-{
-    if (time_us_64() - last_card_time > CARD_INFO_TIMEOUT_US) {
-        DEBUG("\nLast card expired, no identification");
-        return;
-    }
-
-    if (last_card.card_type == NFC_CARD_FELICA) {
-        identify_felica();
-    } else if (last_card.card_type == NFC_CARD_MIFARE) {
-        identify_mifare();
-    } else if (last_card.card_type == NFC_CARD_VICINITY) {
-        identify_15693();
-    }
 }
 
 void display_card(const nfc_card_t *card)
@@ -550,51 +378,13 @@ bool nfc_mifare_auth(const uint8_t uid[4], uint8_t block_id, uint8_t key_id, con
     return api[nfc_module].mifare_auth(uid, block_id, key_id, key);
 }
 
-static void mifare_report_name(uint8_t block_id, const uint8_t block_data[16])
-{
-    if (block_id == 0) {
-        if (memcmp(block_data + 10, "\xf8\x01", 2) == 0) {
-            update_card_name(CARD_NESICA, true);
-        }
-    } else if (block_id == 1) {
-        if (memcmp(block_data + 2, "NBGIC", 5) == 0) {
-            update_card_name(CARD_BANA, true);
-        } else if (memcmp(block_data, "SBSD", 4) == 0) {
-            update_card_name(CARD_AIME, true);
-        }
-    }
-}
-
 bool nfc_mifare_read(uint8_t block_id, uint8_t block_data[16])
 {
     if (!api[nfc_module].mifare_read) {
         return false;
     }
-    
-    bool read_ok = api[nfc_module].mifare_read(block_id, block_data);
 
-    if (!read_ok) {
-        return false;
-    }
-
-    mifare_report_name(block_id, block_data);
-
-    return true;
-}
-
-static void felica_report_name(const uint8_t dfc[2])
-{
-    update_card_name(CARD_AIC, false);
-
-    if (dfc[1] == 0x78) {
-        update_card_name(CARD_AIC_SEGA, true);
-    } else if (dfc[1] == 0x68) {
-        update_card_name(CARD_AIC_KONAMI, true);
-    } else if ((dfc[1] == 0x2a) || (dfc[1] == 0x3a)) {
-        update_card_name(CARD_AIC_BANA, true);
-    } else if (dfc[1] == 0x79) {
-        update_card_name(CARD_AIC_NESICA, true);
-    }
+    return api[nfc_module].mifare_read(block_id, block_data);
 }
 
 bool nfc_felica_read(uint16_t svc_code, uint16_t block_id, uint8_t block_data[16])
@@ -603,13 +393,7 @@ bool nfc_felica_read(uint16_t svc_code, uint16_t block_id, uint8_t block_data[16
         return false;
     }
 
-    bool read_ok = api[nfc_module].felica_read(svc_code, block_id, block_data);
-
-    if (read_ok && (svc_code == 0x000b) && (block_id == 0x8082)) {
-        felica_report_name(block_data + 8); // DFC
-    }
-
-    return read_ok;
+    return api[nfc_module].felica_read(svc_code, block_id, block_data);
 }
 
 void nfc_select(int phase)
@@ -626,23 +410,11 @@ void nfc_deselect()
     }
 }
 
-static void vicinity_report_name(uint8_t block_id, const uint8_t block_data[4])
-{
-    if ((block_id == 0x1b) && (memcmp(block_data, "W_OK", 4) == 0)) {
-        update_card_name(CARD_EAMUSE, true);
-    }
-}
-
 bool nfc_15693_read(const uint8_t uid[8], uint8_t block_id, uint8_t block_data[4])
 {
     if (!api[nfc_module].iso15693_read) {
         return false;
     }
-    
-    bool read_ok = api[nfc_module].iso15693_read(uid, block_id, block_data);
-    if (read_ok) {
-        vicinity_report_name(block_id, block_data);
-    }
 
-    return read_ok;
+    return api[nfc_module].iso15693_read(uid, block_id, block_data);
 }

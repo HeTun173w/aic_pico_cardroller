@@ -1,7 +1,7 @@
 /*
  * Bandai Namco NFC Reader
  * WHowe <github.com/whowechina>
- * 
+ *
  * Use NFC Module to read BANA
  */
 
@@ -12,7 +12,6 @@
 #include <string.h>
 
 #include "hardware/gpio.h"
-#include "hardware/i2c.h"
 
 #include "nfc.h"
 #include "bana.h"
@@ -47,7 +46,7 @@ typedef union __attribute__((packed)) {
             uint8_t padding[3];
             uint8_t len;
             uint8_t len_check;
-        } hdr; 
+        } hdr;
         uint8_t dir;
         uint8_t cmd;
         uint8_t data[0];
@@ -336,7 +335,7 @@ static void cmd_felica_read(void *read_req)
     resp.block_num = block_num;
     resp.cmd = 0x07;
     memcpy(resp.idm, read->idm, 8);
-    
+
     for (int i = 0; i < block_num; i++) {
         uint16_t service = read->service[0] | (read->service[1] << 8);
         uint16_t block = (read->block[i][0] << 8) | read->block[i][1];

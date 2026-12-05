@@ -85,6 +85,14 @@ uint8_t const desc_hid_report_light[] = {
     AIC_PICO_REPORT_DESC_LIGHT,
 };
 
+uint8_t const desc_hid_report_cli[] = {
+    AIC_PICO_REPORT_DESC_CLI,
+};
+
+uint8_t const desc_hid_report_aime[] = {
+    AIC_PICO_REPORT_DESC_AIME_HID,
+};
+
 // Invoked when received GET HID REPORT DESCRIPTOR
 // Application return pointer to descriptor
 // Descriptor contents must exist long enough for transfer to complete
@@ -97,6 +105,10 @@ uint8_t const* tud_hid_descriptor_report_cb(uint8_t itf)
             return desc_hid_report_nkro;
         case 2:
             return desc_hid_report_light;
+        case 3:
+            return desc_hid_report_cli;
+        case 4:
+            return desc_hid_report_aime;
         default:
             return NULL;
     }
@@ -105,20 +117,25 @@ uint8_t const* tud_hid_descriptor_report_cb(uint8_t itf)
 // Configuration Descriptor
 //--------------------------------------------------------------------+
 
-enum { ITF_NUM_CARDIO, ITF_NUM_NKRO, ITF_NUM_LIGHT,
-       ITF_NUM_CLI, ITF_NUM_CLI_DATA,
+enum { ITF_NUM_CARDIO = ITF_HID_CARDIO,
+       ITF_NUM_NKRO = ITF_HID_NKRO,
+       ITF_NUM_LIGHT = ITF_HID_LIGHT,
+       ITF_NUM_CLI_HID = ITF_HID_CLI,
+       ITF_NUM_AIME_HID = ITF_HID_AIME,
        ITF_NUM_AIME, ITF_NUM_AIME_DATA,
        ITF_NUM_TOTAL };
 
-#define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN * 3 + TUD_CDC_DESC_LEN * 2)
+#define CONFIG_TOTAL_LEN \
+    (TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN * 3 + TUD_HID_INOUT_DESC_LEN * 2 + \
+     TUD_CDC_DESC_LEN)
 
 #define EPNUM_CARDIO 0x81
 #define EPNUM_KEY 0x82
 #define EPNUM_LIGHT 0x83
-
-#define EPNUM_CLI_NOTIF 0x85
-#define EPNUM_CLI_OUT   0x06
-#define EPNUM_CLI_IN    0x86
+#define EPNUM_CLI_HID_IN 0x84
+#define EPNUM_CLI_HID_OUT 0x04
+#define EPNUM_AIME_HID_IN 0x89
+#define EPNUM_AIME_HID_OUT 0x05
 
 #define EPNUM_AIME_NOTIF 0x87
 #define EPNUM_AIME_OUT   0x08
@@ -144,9 +161,19 @@ uint8_t const desc_configuration_dev[] = {
                        sizeof(desc_hid_report_light), EPNUM_LIGHT,
                        CFG_TUD_HID_EP_BUFSIZE, 4),
 
-    TUD_CDC_DESCRIPTOR(ITF_NUM_CLI, 7, EPNUM_CLI_NOTIF,
-                       8, EPNUM_CLI_OUT, EPNUM_CLI_IN, 64),
+    /* CLI over HID: 双向 (OUT = 命令, IN = 回显/输出)。CLI 只有这一条路。 */
+    TUD_HID_INOUT_DESCRIPTOR(ITF_NUM_CLI_HID, 12, HID_ITF_PROTOCOL_NONE,
+                             sizeof(desc_hid_report_cli),
+                             EPNUM_CLI_HID_OUT, EPNUM_CLI_HID_IN,
+                             CFG_TUD_HID_EP_BUFSIZE, 1),
 
+    /* AimeIO over HID: 双向 (OUT = AIME 请求, IN = AIME 响应) */
+    TUD_HID_INOUT_DESCRIPTOR(ITF_NUM_AIME_HID, 13, HID_ITF_PROTOCOL_NONE,
+                             sizeof(desc_hid_report_aime),
+                             EPNUM_AIME_HID_OUT, EPNUM_AIME_HID_IN,
+                             CFG_TUD_HID_EP_BUFSIZE, 1),
+
+    /* 串口只留这一个: 给游戏的 AIME 口 (aimeport) */
     TUD_CDC_DESCRIPTOR(ITF_NUM_AIME, 8, EPNUM_AIME_NOTIF,
                        8, EPNUM_AIME_OUT, EPNUM_AIME_IN, 64),
 };
@@ -173,11 +200,13 @@ const char *string_desc_arr[] = {
     "AIC Pico CardIO",
     "AIC Pico Keypad",
     "AIC Pico LED",
-    "AIC Pico CLI Port",
-    "AIC Pico AIME Port",
+    "cliport",                   // 7: (已弃用) 原来的命令行串口; CLI 现在走 clihid, 这一项留着不动索引
+    "aimeport",                  // 8: 唯一的串口 —— 给游戏的读卡器口
     "AIC Pico Red Light",
     "AIC Pico Green Light",
     "AIC Pico Blue Light",
+    "clihid",                    // 12: CLI over HID 接口名
+    "aimehid",                   // 13: AimeIO over HID 接口名
 };
 
 // Invoked when received GET STRING DESCRIPTOR request
@@ -198,7 +227,7 @@ uint16_t const* tud_descriptor_string_cb(uint8_t index, uint16_t langid)
         pico_get_unique_board_id(&board_id);
         sprintf(serial_number_str, "%016llx", *(uint64_t *)&board_id);
     }
-    
+
     const size_t base_num = sizeof(string_desc_arr) / sizeof(string_desc_arr[0]);
     char str[64];
 
