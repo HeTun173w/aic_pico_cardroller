@@ -1,0 +1,80 @@
+name: Build Cardroller
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag (leave empty to build only)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib gcc-mingw-w64-x86-64
+      - name: Fetch Pico SDK 2.2.0
+        run: |
+          git clone --depth 1 --branch 2.2.0 https://github.com/raspberrypi/pico-sdk.git "$RUNNER_TEMP/pico-sdk"
+          git -C "$RUNNER_TEMP/pico-sdk" submodule update --init --depth 1 lib/tinyusb
+          echo "PICO_SDK_PATH=$RUNNER_TEMP/pico-sdk" >> "$GITHUB_ENV"
+      - name: Check light preview
+        run: node tools/light_preview/check_fx_math.js
+      - name: Build RP2040 firmware
+        run: |
+          cmake -G Ninja -S firmware -B build -DPICO_BOARD=pico -DPICO_PLATFORM=rp2040 -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 2
+      - name: Build Windows x64 AimeIO driver
+        working-directory: tools/aimeio-aicpico
+        run: x86_64-w64-mingw32-gcc -shared -O2 -o aicpico.dll aicpico.c aicpico.def -lsetupapi -lhid
+      - name: Package firmware and configurator
+        run: |
+          mkdir -p dist/cardroller/Configurator dist/cardroller/docs
+          cp build/src/aic_pico.uf2 dist/cardroller/cardroller-rp2040.uf2
+          cp tools/aimeio-aicpico/aicpico.dll dist/cardroller/
+          cp tools/aimeio-aicpico/README.md dist/cardroller/docs/AIMEIO.md
+          cp Configurator/index.html dist/cardroller/Configurator/
+          cp README.md LICENSE.txt dist/cardroller/
+          cp docs/ATTRIBUTION.txt docs/pico_pn5180_wiring.png dist/cardroller/docs/
+          git rev-parse HEAD > dist/cardroller/SOURCE_COMMIT.txt
+          cp dist/cardroller/cardroller-rp2040.uf2 dist/
+          cd dist
+          zip -r cardroller-rp2040-package.zip cardroller
+          sha256sum cardroller-rp2040.uf2 cardroller-rp2040-package.zip > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cardroller-rp2040
+          path: |
+            dist/cardroller-rp2040.uf2
+            dist/cardroller-rp2040-package.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+      - name: Publish release
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          cat > "$RUNNER_TEMP/release-notes.txt" <<'NOTES'
+          Cardroller 专用版本：Raspberry Pi Pico（RP2040）+ PN5180 + 28 颗 WS2812。
+
+          - cardroller-rp2040.uf2：按住 BOOTSEL 插入 Pico 后，将此文件复制到 RPI-RP2。
+          - cardroller-rp2040-package.zip：包含固件、Windows x64 AimeIO DLL、网页配置台和说明。
+          - SHA256SUMS.txt：下载文件校验值。
+
+          由 GitHub Actions 编译；尚未进行实机读卡、灯带和游戏兼容性验证。
+          不支持 Pico 2 / RP2350、PN532、AIC Key 或 AIC Touch。
+          NOTES
+          gh release create "$RELEASE_TAG" dist/cardroller-rp2040.uf2 dist/cardroller-rp2040-package.zip dist/SHA256SUMS.txt --target "$GITHUB_SHA" --title "Cardroller $RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.txt"
