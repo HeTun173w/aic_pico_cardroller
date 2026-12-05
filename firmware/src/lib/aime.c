@@ -13,6 +13,8 @@
 
 #include "hardware/gpio.h"
 
+#include "pico/stdlib.h"
+
 #include "nfc.h"
 #include "aime.h"
 
