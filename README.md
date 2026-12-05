@@ -52,7 +52,68 @@ AIME、Bandai Namco、CardIO、FeliCa / ISO14443A / ISO15693 读卡、Virtual AI
 - `cardroller-rp2040-package.zip`：固件、Windows x64 `aicpico.dll`、网页配置台、使用说明和许可。
 - `SHA256SUMS.txt`：固件与分发包的 SHA-256 校验值。
 
-按住 Pico 的 BOOTSEL 接入 USB，将 UF2 拷入 `RPI-RP2`。此固件不能用于 Pico 2 / RP2350。
+## 固件烧录教程（Windows）
+
+本教程适用于 Cardroller 的 **Raspberry Pi Pico / RP2040 + PN5180**。使用支持数据传输的 USB 线；仅能充电的线无法烧录。
+
+### 1. 下载正确的固件
+
+打开[最新 Release](https://github.com/HeTun173w/aic_pico_cardroller/releases/latest)，在 **Assets** 中下载 `cardroller-rp2040.uf2`。如果下载的是 `cardroller-rp2040-package.zip`，先解压，再找到里面的同名 UF2。
+
+烧录时只复制 `.uf2` 文件。ZIP、`aicpico.dll`、网页 `index.html` 和 GitHub 自动提供的 `Source code` 压缩包均不是可烧录固件。本版本不能用于 Pico 2 / RP2350 或 PN532 硬件。
+
+需要核对文件时，一并下载 `SHA256SUMS.txt`，在 PowerShell 中执行：
+
+```powershell
+Get-FileHash ./cardroller-rp2040.uf2 -Algorithm SHA256
+```
+
+将输出的 Hash 与 `SHA256SUMS.txt` 对应文件的值比较，字母大小写不影响结果。
+
+### 2. 进入 BOOTSEL 模式
+
+1. 关闭正在连接读卡器的游戏、串口工具或网页配置台，断开 Pico 的 USB。
+2. 按住 Pico 板上的 **BOOTSEL** 按钮。
+3. 保持按住按钮，将 USB 数据线接入电脑。
+4. 电脑识别出名为 **RPI-RP2** 的磁盘后，松开 BOOTSEL。
+
+BOOTSEL 是 Pico 板上的按钮；Cardroller 外壳如遮住按钮，需要先打开外壳以便操作。不要按上游 AIC Key / Touch 的按键组合，本分支已移除相应逻辑。
+
+### 3. 复制 UF2 并等待重启
+
+打开资源管理器中的 `RPI-RP2`，将下载的 **`cardroller-rp2040.uf2` 拖入这个磁盘**，等待文件复制结束。
+
+写入完成后，`RPI-RP2` 通常会自动消失，Pico 会重启进入 Cardroller 固件。这是正常现象。烧录过程不要拔掉 USB，也不要将文件复制到电脑的普通硬盘来代替 `RPI-RP2`。
+
+### 4. 烧录后检查
+
+1. 设备重启后，以正常方式连接 USB，无需按住 BOOTSEL。正常运行时通常不会显示 `RPI-RP2` 磁盘。
+2. 解压分发包，进入其中的 `Configurator` 文件夹；或使用本仓库的 `Configurator` 目录。
+3. 在该目录打开终端，执行 `python -m http.server 8000`，用桌面版 Chrome / Edge 打开 `http://localhost:8000`。
+4. 在页面中连接设备，选择 CLI 对应的 `clihid`，查看系统与 NFC 状态，确认能识别 PN5180，再检查灯带和刷卡响应。
+5. 根据实际硬件调整亮度、灯效、RGB 顺序及其他配置，修改后保存。
+
+本固件的配置接口为 WebHID，不会出现旧版 CLI 串口。游戏使用的 `aimeport` 串口与可选的 AimeIO `aimehid` 接口用途不同；不要用游戏串口连接网页配置台。
+
+### 升级已有 Cardroller 固件
+
+可以重复上述 BOOTSEL 步骤。如果现有固件的 WebHID CLI 仍能正常连接，也可在配置台的原始命令行输入 `update`，设备会重启进入 USB 烧录模式，再把新的 UF2 复制到 `RPI-RP2`。
+
+升级前记录所需的设置；升级后重新检查配置、设备选择和 COM 口号。新固件与上游的 USB 接口组合不同，Windows 可能重新枚举设备。
+
+### 常见问题
+
+| 现象 | 处理方法 |
+| --- | --- |
+| 按住 BOOTSEL 插入后没有 `RPI-RP2` | 更换确认可传数据的 USB 线，直连电脑 USB 口，重新按住 BOOTSEL 后插入；必要时换电脑排查 |
+| 拷入 UF2 后磁盘消失 | 一般是写入完成并自动重启，按“烧录后检查”验证设备 |
+| 正常接入时没有 `RPI-RP2` | 正常运行固件通常不会提供磁盘；需要重新烧录时再进入 BOOTSEL |
+| 配置台看不到设备 | 使用支持 WebHID 的桌面版 Chrome / Edge 和 localhost 页面，关闭其他占用连接的工具，重新连接并选择 `clihid` |
+| 灯不亮或颜色顺序错误 | 检查供电、GPIO 12 数据线、亮度、灯光开关及 RGB 顺序；烧录成功不代表外部接线正确 |
+| PN5180 不被识别或无法刷卡 | 对照下方 GPIO 表检查接线和供电，先确认配置台能识别模块，再排查具体卡型、读卡参数和游戏设置 |
+
+云端编译通过仅说明代码能生成固件和 DLL，仍需在你的 Cardroller 上验证实际读卡、灯光和游戏兼容性。
+
 
 ## 目录
 
